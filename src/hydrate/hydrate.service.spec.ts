@@ -115,6 +115,31 @@ describe('HydrateService', () => {
     expect(await objectModel.countDocuments({ '_meta.collectionRef.version': '19.1' })).toBe(2);
   });
 
+  it('marks winners per release and backfills old commit markers before serving', async () => {
+    mockStixRepo.getCollections.mockResolvedValue([
+      sourceCollection('19.1', '2026-05-12'),
+      sourceCollection('19.0', '2026-04-22'),
+    ]);
+    mockStixRepo.getCollectionBundle.mockResolvedValue({
+      objects: [
+        { id: 'same', modified: '2024-01-01' },
+        { id: 'same', created: '2024-02-01' },
+      ],
+    });
+    await hydrateService.hydrate();
+    const winners = { '_meta.isLatest': true };
+    expect(await objectModel.countDocuments(winners)).toBe(2);
+    expect(
+      await objectModel.countDocuments({ ...winners, 'stix.created': new Date('2024-02-01') }),
+    ).toBe(2);
+    await collectionModel.updateMany({}, { $unset: { '_meta.winnersReady': 1 } });
+    await objectModel.updateMany({}, { $unset: { '_meta.isLatest': 1 } });
+    await hydrateService.onModuleInit();
+    expect(await collectionModel.countDocuments({ '_meta.winnersReady': true })).toBe(2);
+    expect(await objectModel.countDocuments(winners)).toBe(2);
+    expect(mockStixRepo.getCollectionBundle).toHaveBeenCalledTimes(2);
+  });
+
   it('points the latest-release pointer at the newest release by modified timestamp', async () => {
     // "9.0" > "19.1" lexicographically; the pointer must follow the modified timestamp instead
     mockStixRepo.getCollections.mockResolvedValue([

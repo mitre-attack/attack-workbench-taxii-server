@@ -15,6 +15,9 @@ export const CollectionReleaseSchema = SchemaFactory.createForClass(CollectionRe
 
 @Schema()
 export class CollectionMetaDataEntity {
+  @Prop({ type: Boolean })
+  winnersReady?: boolean;
+
   @Prop({ type: CollectionReleaseSchema, required: true })
   release: CollectionReleaseEntity;
 

@@ -12,6 +12,8 @@ import { HydrateConnectOptions } from './interfaces/hydrate-connect.options';
 import {
   AttackObjectDocument,
   AttackObjectEntity,
+  latestKeys,
+  latestIndexOptions,
   ReleasePointerDocument,
   ReleasePointerEntity,
   TaxiiCollectionDocument,
@@ -67,18 +69,7 @@ export class HydrateService implements OnModuleInit {
         { background: true, name: 'taxii_objects_by_collection' },
       );
 
-      await this.ensureIndex(
-        this.stixObjectModel.collection,
-        {
-          '_meta.collectionRef.id': 1,
-          '_meta.collectionRef.version': 1,
-          'stix.id': 1,
-          'stix.modified': -1,
-          'stix.created': -1,
-          '_meta.createdAt': -1,
-        },
-        { background: true, name: 'taxii_latest_objects_by_collection' },
-      );
+      await this.stixObjectModel.collection.createIndex(latestKeys, latestIndexOptions);
 
       await this.ensureIndex(
         this.stixObjectModel.collection,
@@ -91,6 +82,19 @@ export class HydrateService implements OnModuleInit {
       );
 
       this.logger.debug('Successfully ensured all required indexes');
+
+      // Upgrades may reuse the volume with hydrateOnBoot disabled. Backfill committed
+      // releases before accepting requests, without changing TAXII date-added values.
+      const pending = await this.collectionModel
+        .find({ '_meta.release.version': { $type: 'string' }, '_meta.winnersReady': { $ne: true } })
+        .lean();
+      for (const pair of pending) {
+        await this.markLatest(pair.id, pair._meta.release.version);
+        await this.collectionModel.updateOne(
+          { _id: pair._id },
+          { $set: { '_meta.winnersReady': true } },
+        );
+      }
 
       // Try hydration only after indexes are created
       if (this.options.hydrateOnBoot) {
@@ -145,6 +149,7 @@ export class HydrateService implements OnModuleInit {
       canWrite: taxiiDto.canWrite,
       mediaTypes: taxiiDto.mediaTypes,
       _meta: {
+        winnersReady: true,
         release: {
           version: sourceCollection.stix.x_mitre_version,
           modified: this.safeDate(sourceCollection.stix.modified),
@@ -176,6 +181,43 @@ export class HydrateService implements OnModuleInit {
         createdAt: new Date(),
       },
     };
+  }
+
+  private async markLatest(collectionId: string, version: string): Promise<void> {
+    const scope = {
+      '_meta.collectionRef.id': collectionId,
+      '_meta.collectionRef.version': version,
+    };
+    const keys = this.stixObjectModel
+      .find(scope)
+      .select('_id stix.id stix.modified stix.created _meta.createdAt')
+      .lean()
+      .cursor();
+    const winners = new Map<string, { id: string; date: number; added: number }>();
+    try {
+      for await (const key of keys) {
+        const id = String(key._id);
+        const date = (key.stix.modified ?? key.stix.created)?.getTime() ?? -Infinity;
+        const added = key._meta.createdAt.getTime();
+        const old = winners.get(key.stix.id);
+        if (
+          !old ||
+          date > old.date ||
+          (date === old.date && (added > old.added || (added === old.added && id < old.id)))
+        ) {
+          winners.set(key.stix.id, { id, date, added });
+        }
+      }
+    } finally {
+      await keys.close();
+    }
+    const ids = Array.from(winners.values(), (winner) => winner.id);
+    for (let i = 0; i < ids.length; i += 1000) {
+      await this.stixObjectModel.updateMany(
+        { ...scope, _id: { $in: ids.slice(i, i + 1000) }, '_meta.isLatest': { $ne: true } },
+        { $set: { '_meta.isLatest': true } },
+      );
+    }
   }
 
   /**
@@ -223,6 +265,8 @@ export class HydrateService implements OnModuleInit {
       }));
       await this.stixObjectModel.bulkWrite(batch);
     }
+
+    await this.markLatest(collectionId, version);
 
     // Commit marker: written last so a partially hydrated release is never considered complete
     await this.collectionModel.create(this.createTaxiiCollectionEntity(sourceCollection));

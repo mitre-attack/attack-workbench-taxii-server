@@ -5,6 +5,12 @@ import { closeInMongodConnection, rootMongooseTestModule } from 'src/../test/tes
 import { TaxiiLoggerModule } from 'src/common/logger/taxii-logger.module';
 import { TaxiiConfigModule } from 'src/config';
 import { AttackObjectDocument, AttackObjectEntity, AttackObjectSchema } from 'src/hydrate/schema';
+import {
+  latestKeys,
+  latestIndexOptions,
+  TaxiiCollectionEntity,
+  TaxiiCollectionSchema,
+} from 'src/hydrate/schema';
 import { FilterModule } from '../filter/filter.module';
 import { ObjectModule } from './object.module';
 import { ObjectRepository } from './object.repository';
@@ -21,6 +27,7 @@ describe('ObjectRepository', () => {
     release: string,
     modified: string,
     createdAt: string,
+    isLatest = false,
   ): object {
     return {
       stix: {
@@ -30,6 +37,7 @@ describe('ObjectRepository', () => {
         modified: new Date(modified),
       },
       _meta: {
+        isLatest,
         collectionRef: {
           id: collectionId,
           title: 'Enterprise ATT&CK',
@@ -62,7 +70,10 @@ describe('ObjectRepository', () => {
         FilterModule,
         ObjectModule,
         rootMongooseTestModule(),
-        MongooseModule.forFeature([{ name: AttackObjectEntity.name, schema: AttackObjectSchema }]),
+        MongooseModule.forFeature([
+          { name: AttackObjectEntity.name, schema: AttackObjectSchema },
+          { name: TaxiiCollectionEntity.name, schema: TaxiiCollectionSchema },
+        ]),
       ],
       providers: [ObjectRepository],
     }).compile();
@@ -125,12 +136,14 @@ describe('ObjectRepository', () => {
         '18.1',
         '2024-02-01T00:00:00.000Z',
         '2025-11-01T00:00:00.000Z',
+        true,
       ),
       attackObject(
         'attack-pattern--002',
         '18.1',
         '2024-03-01T00:00:00.000Z',
         '2025-11-02T00:00:00.000Z',
+        true,
       ),
       // A different release of the same collection; must not leak into the response
       attackObject(
@@ -138,9 +151,20 @@ describe('ObjectRepository', () => {
         '18.0',
         '2024-04-01T00:00:00.000Z',
         '2025-10-01T00:00:00.000Z',
+        true,
       ),
     ]);
 
+    await attackObjectsModel.collection.createIndex(latestKeys, latestIndexOptions);
+    const collections = module.get<Model<TaxiiCollectionEntity>>(
+      getModelToken(TaxiiCollectionEntity.name),
+    );
+    await collections.collection.insertOne({
+      id: collectionId,
+      _meta: { release: { version: '18.1' } },
+    });
+    await expect(collectCollectionObjects('18.1', true)).rejects.toThrow('being prepared');
+    await collections.updateOne({ id: collectionId }, { $set: { '_meta.winnersReady': true } });
     const objects = await collectCollectionObjects('18.1', true);
 
     expect(objects).toHaveLength(2);

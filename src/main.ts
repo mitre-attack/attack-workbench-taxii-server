@@ -7,6 +7,8 @@ import * as http from 'http';
 import * as https from 'https';
 import { AppModule } from './app.module';
 import { TaxiiConfigModule, TaxiiConfigService } from './config';
+import { getConnectionToken } from '@nestjs/mongoose';
+import { assertDatabaseReady } from './migrations/runner';
 
 /**
  * Starts the Nest.js application
@@ -39,6 +41,7 @@ export async function bootstrap() {
     //                                                              config)
     new ExpressAdapter(server),
   );
+  await assertDatabaseReady(app.get(getConnectionToken()));
 
   // ** Set the API ROOT ** //
   app.setGlobalPrefix(tempConfigService.API_ROOT_PATH, {

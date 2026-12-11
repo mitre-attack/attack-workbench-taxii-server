@@ -134,7 +134,7 @@ describe('HydrateService', () => {
     expect(await objectModel.countDocuments({ '_meta.collectionRef.version': '19.1' })).toBe(2);
   });
 
-  it('marks winners per release and backfills old commit markers before serving', async () => {
+  it('repairs old-format commits on a later sync before publishing ready release pointers', async () => {
     mockStixRepo.getCollections.mockResolvedValue([
       sourceCollection('19.1', '2026-05-12'),
       sourceCollection('19.0', '2026-04-22'),
@@ -153,7 +153,7 @@ describe('HydrateService', () => {
     ).toBe(2);
     await collectionModel.updateMany({}, { $unset: { '_meta.winnersReady': 1 } });
     await objectModel.updateMany({}, { $unset: { '_meta.isLatest': 1 } });
-    await hydrateService.onModuleInit();
+    await hydrateService.findAndStoreTaxiiResources();
     expect(await collectionModel.countDocuments({ '_meta.winnersReady': true })).toBe(2);
     expect(await objectModel.countDocuments(winners)).toBe(2);
     expect(mockStixRepo.getCollectionBundle).toHaveBeenCalledTimes(2);

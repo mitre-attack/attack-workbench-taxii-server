@@ -102,6 +102,25 @@ describe('HydrateService', () => {
     await closeInMongodConnection();
   });
 
+  it('shares an active sync across entry points and permits retry after failure', async () => {
+    let fail: (reason: Error) => void;
+    mockStixRepo.getCollections.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        fail = reject;
+      }),
+    );
+    const manual = hydrateService.hydrate();
+    const scheduled = hydrateService.findAndStoreTaxiiResources();
+    expect(mockStixRepo.getCollections).toHaveBeenCalledTimes(1);
+    fail(new Error('source unavailable'));
+    await Promise.all(
+      [manual, scheduled].map((run) => expect(run).rejects.toThrow('source unavailable')),
+    );
+    mockStixRepo.getCollections.mockResolvedValueOnce([]);
+    await hydrateService.findAndStoreTaxiiResources();
+    expect(mockStixRepo.getCollections).toHaveBeenCalledTimes(2);
+  });
+
   it('hydrates every (collection, release) pair advertised by the source', async () => {
     mockStixRepo.getCollections.mockResolvedValue([
       sourceCollection('19.1', '2026-05-12T14:00:00.188Z'),

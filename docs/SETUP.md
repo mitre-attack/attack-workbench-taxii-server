@@ -194,6 +194,10 @@ configured STIX data source (as determined by the `TAXII_STIX_DATA_SRC` environm
 instance, or the official MITRE ATT&CK releases on GitHub) and writes them to Mongo Collections that the
 `taxii21-server` process queries resources from.
 
+Run **one collector process per MongoDB database**; multiple API workers can share that database.
+Within that collector, boot, manual, and scheduled hydration calls share an in-progress sync rather than starting another.
+This guard does not coordinate separate processes: stop the old collector before starting its replacement.
+
 Hydration is additive: every (collection, release) pair advertised by the STIX data source is hydrated exactly once and
 exposed through its own TAXII API root (e.g. `api/v21/attack-19.1`), while the default API root (`api/v21`) always
 tracks the latest release. When the ATT&CK team publishes a new release, the collector picks it up automatically on the

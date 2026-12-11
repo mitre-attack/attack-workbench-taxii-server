@@ -38,6 +38,8 @@ import {
 @Injectable()
 export class HydrateService implements OnModuleInit {
   private readonly logger: LoggerService = new Logger(HydrateService.name);
+  // Process-local: deployments must run only one collector per database.
+  private activeSync?: Promise<void>;
 
   constructor(
     @Inject(STIX_REPO_TOKEN) private stixRepo: StixRepositoryInterface,
@@ -373,7 +375,14 @@ export class HydrateService implements OnModuleInit {
   @Cron(CronExpression.EVERY_30_MINUTES, {
     name: GET_TAXII_RESOURCES_JOB_TOKEN,
   })
-  async findAndStoreTaxiiResources(): Promise<void> {
+  findAndStoreTaxiiResources(): Promise<void> {
+    // Boot/manual hydration and cron ticks join the same run, including its failure.
+    return (this.activeSync ??= this.syncReleases().finally(() => {
+      this.activeSync = undefined;
+    }));
+  }
+
+  private async syncReleases(): Promise<void> {
     this.logger.debug('Starting database collection and object hydration');
 
     let sourceCollections: WorkbenchCollectionDto[];

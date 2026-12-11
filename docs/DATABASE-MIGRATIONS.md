@@ -1,0 +1,21 @@
+# Database migrations
+
+Database upgrades are a release step, not an HTTP request, scheduled job, or optional GitHub hydration. Run one migration process per database with all old collectors stopped. API workers need read access to `taxii_migrations`; the migration principal also needs index creation and data write privileges. Use the same TAXII configuration and target MongoDB database as the workers.
+
+## Startup and cutover
+
+1. Rehearse on a restored backup; measure elapsed time and verify restoration. Drain traffic, stop old writers, and take a consistent backup. Never start two MongoDB servers against the same data directory.
+2. Start MongoDB. The default container command executes `node dist/migrate.js && exec pm2-runtime ecosystem.config.js`. `npm run start:prod` also runs the migration before PM2. For separate/API-only or development processes, build first (`npm run build`) and run `npm run db:migrate` explicitly. An orchestrator overriding the container command must schedule this step itself. Use one designated job when starting multiple replicas. Do not use a rolling reload with an old collector still running.
+3. `src/migrate.ts` loads the normal TAXII configuration and runs the ordered registry in `src/migrations/runner.ts`. Each migration claims a unique ID in the target database's `taxii_migrations` collection, performs its work, then records `applied`. Already applied steps are skipped. Unknown or non-prefix history, a running step, or an error blocks startup. `npm run db:migrate -- --check` only verifies recorded history; it does not rerun or repair data.
+4. Only after success do PM2 HTTP workers and the collector start. Both direct entry points independently check the ledger before listening or scheduling work. `TAXII_HYDRATE_ON_BOOT` controls fetching source content, not database migration. On an empty database the schema migration succeeds before initial content hydration; migration success alone is not data readiness.
+5. Keep traffic drained until a known default-root and pinned-root object/manifest request succeeds with expected content and date-added headers. For release 001 check `db.getCollection('object-resources').getIndexes()` for `taxii_release_winners` and verify `db.getCollection('collection-resources').countDocuments({'_meta.release.version': {$type:'string'}, '_meta.winnersReady': {$ne:true}})` is zero. Do not use a liveness ping as a substitute. If ECS may kill a slow preflight, run it as a maintenance task against the sole MongoDB instance before starting the service, or explicitly allow the measured migration time in the startup health/grace settings.
+
+## Failure and retry
+
+A failed step exits nonzero; subsequent steps and the default PM2 launch do not run. Fix the cause and rerun. A process killed mid-step can leave a `running` claim. Inspect `db.taxii_migrations.find()` and the job logs. Only after confirming the owner has stopped, remove **that exact** claim with `deleteOne({_id: <id>, state: 'running', owner: <observed owner>})` and rerun. Do not delete applied records, force an applied state, or steal a live claim. For rollback, stop the replacement and restore the verified backup with the prior release; no automatic down migrations are provided.
+
+## Release 001 and future changes
+
+`001-release-winners` creates the partial index and prepares committed collection/release pairs, marking each ready only after its winner writes succeed. It neither re-downloads bundles nor rewrites TAXII date-added timestamps. This upgrades the per-release schema; it is not a converter for earlier, pre-release-root data. Future syncs reconcile late unprepared commit markers and only publish pointers to ready releases. That is data reconciliation, not execution of historical migrations on a timer.
+
+Add each subsequent change as a uniquely numbered, append-only migration with one `up` function and one registry entry. Never change the meaning of an applied ID, including via its helper functions. A step must be resumable after partial writes and must throw on failure. Test a prior-format database, a new database, failure/retry, and repeat invocation; document privileges, expected downtime, verification, and rollback. Keep historic schema/index contracts stable or freeze the implementation when changing shared helpers.

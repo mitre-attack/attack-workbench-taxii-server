@@ -1,10 +1,11 @@
 // object.repository.ts
-import { Injectable } from '@nestjs/common';
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { TaxiiNotFoundException } from 'src/common/exceptions';
 import { TaxiiLoggerService as Logger } from 'src/common/logger';
 import { AttackObjectDocument, AttackObjectEntity } from 'src/hydrate/schema/attack-object.schema';
+import { TaxiiCollectionEntity, TaxiiCollectionDocument } from 'src/hydrate/schema';
 
 export interface FindByCollectionIdOptions {
   latestOnly?: boolean;
@@ -16,6 +17,8 @@ export class ObjectRepository {
     private readonly logger: Logger,
     @InjectModel(AttackObjectEntity.name)
     private attackObjectsModel: Model<AttackObjectDocument>,
+    @InjectModel(TaxiiCollectionEntity.name)
+    private collectionModel: Model<TaxiiCollectionDocument>,
   ) {
     logger.setContext(ObjectRepository.name);
   }
@@ -38,53 +41,24 @@ export class ObjectRepository {
     options: FindByCollectionIdOptions = {},
   ): AsyncIterableIterator<AttackObjectEntity> {
     if (options.latestOnly) {
-      const cursor = this.attackObjectsModel
-        .aggregate([
-          {
-            $match: {
-              '_meta.collectionRef.id': collectionId,
-              '_meta.collectionRef.version': release,
-            },
-          },
-          {
-            $addFields: {
-              _taxiiVersionDate: { $ifNull: ['$stix.modified', '$stix.created'] },
-            },
-          },
-          {
-            $sort: {
-              'stix.id': 1,
-              _taxiiVersionDate: -1,
-              '_meta.createdAt': -1,
-            },
-          },
-          { $group: { _id: '$stix.id', document: { $first: '$$ROOT' } } },
-          { $replaceRoot: { newRoot: '$document' } },
-          { $project: { _taxiiVersionDate: 0 } },
-          { $sort: { '_meta.createdAt': 1 } },
-        ])
-        .allowDiskUse(true)
-        .cursor();
-
-      for (let doc = await cursor.next(); doc != null; doc = await cursor.next()) {
-        yield this.attackObjectsModel.hydrate(doc);
-      }
-
-      this.logger.debug(
-        `Finished streaming latest objects of collection ${collectionId} (release ${release}) from database`,
-      );
-      return;
+      // The HTTP and hydration workers start independently. Never return/cache partial winners.
+      const pair = await this.collectionModel
+        .findOne({ id: collectionId, '_meta.release.version': release })
+        .select('_meta.winnersReady')
+        .lean();
+      if (!pair) return;
+      if (!pair._meta?.winnersReady)
+        throw new ServiceUnavailableException('Release winner index is being prepared');
     }
-
-    const cursor = this.attackObjectsModel
-      .find({
-        '_meta.collectionRef.id': collectionId,
-        '_meta.collectionRef.version': release,
-      })
-      .sort({ '_meta.createdAt': 1 }) // Uses taxii_objects_by_collection index
-      .cursor();
-
-    for (let doc = await cursor.next(); doc != null; doc = await cursor.next()) {
+    const query = this.attackObjectsModel.find({
+      '_meta.collectionRef.id': collectionId,
+      '_meta.collectionRef.version': release,
+      ...(options.latestOnly ? { '_meta.isLatest': true } : {}),
+    });
+    if (options.latestOnly)
+      query.sort({ '_meta.createdAt': 1, _id: 1 }).hint('taxii_release_winners');
+    else query.sort({ '_meta.createdAt': 1 });
+    for await (const doc of query.cursor()) {
       yield doc;
     }
 

@@ -9,9 +9,12 @@ import { StixRepositoryInterface } from 'src/stix/providers/stix.repository.inte
 import { TaxiiCollectionDto } from 'src/taxii/providers/collection/dto';
 import { GET_TAXII_RESOURCES_JOB_TOKEN, HYDRATE_OPTIONS_TOKEN } from './constants';
 import { HydrateConnectOptions } from './interfaces/hydrate-connect.options';
+import { markLatest, preparePendingReleases } from './release-winners';
 import {
   AttackObjectDocument,
   AttackObjectEntity,
+  latestKeys,
+  latestIndexOptions,
   ReleasePointerDocument,
   ReleasePointerEntity,
   TaxiiCollectionDocument,
@@ -36,6 +39,8 @@ import {
 @Injectable()
 export class HydrateService implements OnModuleInit {
   private readonly logger: LoggerService = new Logger(HydrateService.name);
+  // Process-local: deployments must run only one collector per database.
+  private activeSync?: Promise<void>;
 
   constructor(
     @Inject(STIX_REPO_TOKEN) private stixRepo: StixRepositoryInterface,
@@ -67,18 +72,7 @@ export class HydrateService implements OnModuleInit {
         { background: true, name: 'taxii_objects_by_collection' },
       );
 
-      await this.ensureIndex(
-        this.stixObjectModel.collection,
-        {
-          '_meta.collectionRef.id': 1,
-          '_meta.collectionRef.version': 1,
-          'stix.id': 1,
-          'stix.modified': -1,
-          'stix.created': -1,
-          '_meta.createdAt': -1,
-        },
-        { background: true, name: 'taxii_latest_objects_by_collection' },
-      );
+      await this.stixObjectModel.collection.createIndex(latestKeys, latestIndexOptions);
 
       await this.ensureIndex(
         this.stixObjectModel.collection,
@@ -145,6 +139,7 @@ export class HydrateService implements OnModuleInit {
       canWrite: taxiiDto.canWrite,
       mediaTypes: taxiiDto.mediaTypes,
       _meta: {
+        winnersReady: true,
         release: {
           version: sourceCollection.stix.x_mitre_version,
           modified: this.safeDate(sourceCollection.stix.modified),
@@ -224,6 +219,8 @@ export class HydrateService implements OnModuleInit {
       await this.stixObjectModel.bulkWrite(batch);
     }
 
+    await markLatest(this.stixObjectModel, collectionId, version);
+
     // Commit marker: written last so a partially hydrated release is never considered complete
     await this.collectionModel.create(this.createTaxiiCollectionEntity(sourceCollection));
 
@@ -242,6 +239,7 @@ export class HydrateService implements OnModuleInit {
   private async updateLatestReleasePointers(): Promise<void> {
     const latestReleases: Array<{ _id: string; version: string; modified: Date }> =
       await this.collectionModel.aggregate([
+        { $match: { '_meta.winnersReady': true, '_meta.release.version': { $type: 'string' } } },
         { $sort: { id: 1, '_meta.release.modified': -1 } },
         {
           $group: {
@@ -329,7 +327,14 @@ export class HydrateService implements OnModuleInit {
   @Cron(CronExpression.EVERY_30_MINUTES, {
     name: GET_TAXII_RESOURCES_JOB_TOKEN,
   })
-  async findAndStoreTaxiiResources(): Promise<void> {
+  findAndStoreTaxiiResources(): Promise<void> {
+    // Boot/manual hydration and cron ticks join the same run, including its failure.
+    return (this.activeSync ??= this.syncReleases().finally(() => {
+      this.activeSync = undefined;
+    }));
+  }
+
+  private async syncReleases(): Promise<void> {
     this.logger.debug('Starting database collection and object hydration');
 
     let sourceCollections: WorkbenchCollectionDto[];
@@ -354,6 +359,8 @@ export class HydrateService implements OnModuleInit {
       }
     }
 
+    // A previously running older collector may have published after migration.
+    await preparePendingReleases(this.stixObjectModel, this.collectionModel);
     await this.updateLatestReleasePointers();
     await this.removeOrphanedReleases(sourceCollections);
   }

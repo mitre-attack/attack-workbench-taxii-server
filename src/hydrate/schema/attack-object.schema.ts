@@ -22,6 +22,9 @@ export const CollectionRefSchema = SchemaFactory.createForClass(CollectionRefEnt
 
 @Schema()
 export class ObjectMetaDataEntity {
+  @Prop({ type: Boolean })
+  isLatest?: boolean;
+
   @Prop({ type: CollectionRefSchema, required: true })
   collectionRef: CollectionRefEntity;
 
@@ -82,21 +85,18 @@ AttackObjectSchema.index(
   },
 );
 
-// Required for "Get Objects" endpoint default latest-version grouping
-AttackObjectSchema.index(
-  {
-    '_meta.collectionRef.id': 1,
-    '_meta.collectionRef.version': 1,
-    'stix.id': 1,
-    'stix.modified': -1,
-    'stix.created': -1,
-    '_meta.createdAt': -1,
-  },
-  {
-    background: true,
-    name: 'taxii_latest_objects_by_collection',
-  },
-);
+// Only winners occupy this index. Equality on collection/release leaves rows in TAXII order.
+export const latestKeys = {
+  '_meta.collectionRef.id': 1,
+  '_meta.collectionRef.version': 1,
+  '_meta.createdAt': 1,
+  _id: 1,
+} as const;
+export const latestIndexOptions = {
+  name: 'taxii_release_winners',
+  partialFilterExpression: { '_meta.isLatest': true },
+};
+AttackObjectSchema.index(latestKeys, latestIndexOptions);
 
 // Required for "Get An Object" endpoint
 AttackObjectSchema.index(

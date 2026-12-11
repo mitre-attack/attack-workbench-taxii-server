@@ -1,6 +1,8 @@
 import { NestApplication, NestFactory } from '@nestjs/core';
 import { TaxiiConfigModule, TaxiiConfigService } from './config';
 import { HydrateModule } from './hydrate/hydrate.module';
+import { getConnectionToken } from '@nestjs/mongoose';
+import { assertDatabaseReady } from './migrations/runner';
 
 /**
  * Starts the Nest.js application
@@ -13,6 +15,7 @@ export async function bootstrap() {
     HydrateModule.register(tempConfigService.createHydrateConnectOptions()),
   );
 
+  await assertDatabaseReady(app.get(getConnectionToken()));
   // ** Initialize the Nest application ** //
   await app.init();
 
